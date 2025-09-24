@@ -156,3 +156,140 @@
     (ok true)
   )
 )
+
+;; Join Investment Collective
+(define-public (join-collective (deposit-amount uint))
+  (begin
+    (try! (ensure-initialized))
+    (asserts! (>= deposit-amount (var-get minimum-deposit)) ERR_BELOW_MINIMUM)
+    (asserts! (> deposit-amount u0) ERR_INVALID_AMOUNT)
+
+    ;; Transfer STX to protocol
+    (try! (stx-transfer? deposit-amount tx-sender (as-contract tx-sender)))
+
+    ;; Record deposit with time-lock
+    (map-set user-deposits tx-sender {
+      deposit-amount: deposit-amount,
+      unlock-height: (+ stacks-block-height (var-get lock-period)),
+      deposit-block: stacks-block-height,
+    })
+
+    ;; Issue governance tokens
+    (mint-governance-tokens tx-sender deposit-amount)
+  )
+)
+
+;; Exit Investment Collective
+(define-public (exit-collective (withdrawal-amount uint))
+  (begin
+    (try! (ensure-initialized))
+    (asserts! (> withdrawal-amount u0) ERR_INVALID_AMOUNT)
+
+    (let (
+        (deposit-info (unwrap! (map-get? user-deposits tx-sender) ERR_UNAUTHORIZED))
+        (token-balance (unwrap! (get-token-balance tx-sender) ERR_UNAUTHORIZED))
+      )
+      (asserts! (>= stacks-block-height (get unlock-height deposit-info))
+        ERR_FUNDS_LOCKED
+      )
+      (asserts! (>= token-balance withdrawal-amount) ERR_INSUFFICIENT_BALANCE)
+
+      ;; Burn governance tokens
+      (try! (burn-governance-tokens tx-sender withdrawal-amount))
+
+      ;; Return STX to user
+      (as-contract (stx-transfer? withdrawal-amount (as-contract tx-sender) tx-sender))
+    )
+  )
+)
+
+;; Create Investment Proposal
+(define-public (create-investment-proposal
+    (title (string-ascii 256))
+    (funding-amount uint)
+    (recipient principal)
+    (duration uint)
+  )
+  (begin
+    (try! (ensure-initialized))
+    (asserts! (> (len title) u0) ERR_EMPTY_DESCRIPTION)
+    (asserts! (> funding-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (not (is-eq recipient (as-contract tx-sender))) ERR_INVALID_TARGET)
+    (asserts!
+      (and
+        (>= duration MIN_PROPOSAL_DURATION)
+        (<= duration MAX_PROPOSAL_DURATION)
+      )
+      ERR_INVALID_DURATION
+    )
+
+    (let (
+        (creator-tokens (unwrap! (map-get? token-balances tx-sender) ERR_UNAUTHORIZED))
+        (new-proposal-id (+ (var-get proposal-counter) u1))
+      )
+      (asserts! (> creator-tokens u0) ERR_UNAUTHORIZED)
+
+      ;; Create proposal
+      (map-set governance-proposals new-proposal-id {
+        creator: tx-sender,
+        title: title,
+        funding-amount: funding-amount,
+        recipient: recipient,
+        expiration-height: (+ stacks-block-height duration),
+        is-executed: false,
+        approval-votes: u0,
+        rejection-votes: u0,
+      })
+
+      (var-set proposal-counter new-proposal-id)
+      (ok new-proposal-id)
+    )
+  )
+)
+
+;; Cast Governance Vote
+(define-public (cast-vote
+    (proposal-id uint)
+    (approve bool)
+  )
+  (begin
+    (try! (ensure-initialized))
+    (try! (validate-proposal-exists proposal-id))
+
+    (let (
+        (proposal (unwrap! (map-get? governance-proposals proposal-id)
+          ERR_PROPOSAL_NOT_FOUND
+        ))
+        (voter-power (get-voting-power tx-sender))
+        (vote-key {
+          proposal-id: proposal-id,
+          voter: tx-sender,
+        })
+      )
+      (asserts! (> voter-power u0) ERR_UNAUTHORIZED)
+      (asserts! (< stacks-block-height (get expiration-height proposal))
+        ERR_PROPOSAL_EXPIRED
+      )
+      (asserts! (is-none (map-get? proposal-votes vote-key)) ERR_ALREADY_VOTED)
+
+      ;; Record vote
+      (map-set proposal-votes vote-key approve)
+
+      ;; Update vote tallies
+      (map-set governance-proposals proposal-id
+        (merge proposal {
+          approval-votes: (if approve
+            (+ (get approval-votes proposal) voter-power)
+            (get approval-votes proposal)
+          ),
+          rejection-votes: (if approve
+            (get rejection-votes proposal)
+            (+ (get rejection-votes proposal) voter-power)
+          ),
+        })
+      )
+
+      (ok true)
+    )
+  )
+)
