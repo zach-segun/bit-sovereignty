@@ -293,3 +293,88 @@
     )
   )
 )
+
+;; Execute Approved Proposal
+(define-public (execute-proposal (proposal-id uint))
+  (begin
+    (try! (ensure-initialized))
+    (try! (validate-proposal-exists proposal-id))
+
+    (let (
+        (proposal (unwrap! (map-get? governance-proposals proposal-id)
+          ERR_PROPOSAL_NOT_FOUND
+        ))
+        (contract-balance (stx-get-balance (as-contract tx-sender)))
+      )
+      (asserts! (not (get is-executed proposal)) ERR_UNAUTHORIZED)
+      (asserts! (>= stacks-block-height (get expiration-height proposal))
+        ERR_PROPOSAL_EXPIRED
+      )
+      (asserts! (> (get approval-votes proposal) (get rejection-votes proposal))
+        ERR_UNAUTHORIZED
+      )
+      (asserts! (>= contract-balance (get funding-amount proposal))
+        ERR_INSUFFICIENT_BALANCE
+      )
+
+      ;; Execute approved proposal
+      (try! (as-contract (stx-transfer? (get funding-amount proposal) (as-contract tx-sender)
+        (get recipient proposal)
+      )))
+
+      ;; Mark as executed
+      (map-set governance-proposals proposal-id
+        (merge proposal { is-executed: true })
+      )
+
+      (ok true)
+    )
+  )
+)
+
+;; READ-ONLY FUNCTIONS
+
+(define-read-only (get-token-balance (account principal))
+  (ok (default-to u0 (map-get? token-balances account)))
+)
+
+(define-read-only (get-total-supply)
+  (ok (var-get total-token-supply))
+)
+
+(define-read-only (get-proposal-details (proposal-id uint))
+  (ok (map-get? governance-proposals proposal-id))
+)
+
+(define-read-only (get-deposit-status (account principal))
+  (ok (map-get? user-deposits account))
+)
+
+(define-read-only (get-user-vote
+    (proposal-id uint)
+    (voter principal)
+  )
+  (ok (map-get? proposal-votes {
+    proposal-id: proposal-id,
+    voter: voter,
+  }))
+)
+
+(define-read-only (get-protocol-stats)
+  (ok {
+    total-supply: (var-get total-token-supply),
+    proposal-count: (var-get proposal-counter),
+    contract-balance: (stx-get-balance (as-contract tx-sender)),
+    is-initialized: (var-get protocol-initialized),
+  })
+)
+
+(define-read-only (is-proposal-active (proposal-id uint))
+  (match (map-get? governance-proposals proposal-id)
+    proposal (ok (and
+      (< stacks-block-height (get expiration-height proposal))
+      (not (get is-executed proposal))
+    ))
+    (err ERR_PROPOSAL_NOT_FOUND)
+  )
+)
